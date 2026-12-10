@@ -38,11 +38,20 @@ e qualquer outro cliente que rode servidores MCP locais.
 | `read_topic` | **Lê o conteúdo** de um tópico: textos, descrições, páginas, capítulos de livros, links externos |
 | `download_file` | Baixa **um** arquivo do AVA para a sua pasta de downloads |
 | `download_course_files` | Baixa **todos** os arquivos de uma disciplina, organizados por tópico |
-| `upcoming_events` | Próximos prazos e eventos do calendário |
-| `assignments` | Tarefas de uma disciplina, com prazo, descrição e anexos (URLs para `download_file`) |
-| `grades` | Suas notas em uma disciplina |
-| `forum_discussions` | Avisos e discussões recentes dos fóruns |
+| `upcoming_events` | Próximos prazos pendentes |
+| `calendar` | Todos os eventos do calendário: provas e aulas marcadas, prazos, eventos do site |
+| `assignments` | Tarefas de uma disciplina, com prazo, descrição, anexos, situação do envio, nota e comentário do professor |
+| `quizzes` / `quiz_review` | Questionários com prazos, tentativas e nota; revisão das questões corrigidas |
+| `grades` | Suas notas em uma disciplina, ou a nota final de todas |
+| `progress` | Atividades pendentes e concluídas de uma disciplina |
+| `course_updates` | O que mudou numa disciplina nos últimos dias |
+| `forum_discussions` / `forum_posts` | Avisos e discussões dos fóruns; todas as respostas de uma discussão |
+| `participants` | Professores de uma disciplina, ou a turma inteira (só disciplinas em que você está matriculado) |
 | `notifications` | Notificações do AVA |
+| `messages` / `conversation` | Suas conversas de mensagens e o conteúdo de cada uma |
+| `send_message` | **Envia** uma mensagem em seu nome (o Claude deve pedir sua confirmação antes) |
+| `read_file` | Lê o texto de PDFs, DOCX, PPTX, ODT e HTML do AVA |
+| `submit_assignment` | **Entrega** arquivos do computador numa tarefa (só no modo local; não substitui entrega existente sem confirmação) |
 | `search_courses` | Busca disciplinas no catálogo |
 
 ### 📖 Ler os tópicos: `course_contents` e `read_topic`
@@ -286,3 +295,7 @@ Projeto independente e não oficial, sem vínculo com a FURG. Use por sua conta 
 ## 📄 Licença
 
 [MIT](LICENSE)
+
+## Usar sem o computador ligado
+
+Veja [DEPLOY.md](DEPLOY.md): o mesmo servidor roda no Google Cloud Run como conector remoto do Claude, com OAuth de dono único.
