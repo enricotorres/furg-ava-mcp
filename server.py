@@ -10,6 +10,9 @@ Variáveis de ambiente:
   MCP_TRANSPORT           "stdio" (padrão) ou "http" (conector remoto, ver DEPLOY.md)
   PORT                    porta HTTP no modo http (padrão 8080)
 """
+import base64
+import hashlib
+import hmac
 import html as htmllib
 import json
 import logging
@@ -22,7 +25,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse, urlencode, urlsplit, urlunsplit, parse_qsl, unquote
+from urllib.parse import urlparse, urlencode, urlsplit, urlunsplit, parse_qsl, unquote, quote
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -38,7 +41,7 @@ TZ = ZoneInfo(os.environ.get("AVA_TZ", "America/Sao_Paulo"))
 REMOTE = os.environ.get("MCP_TRANSPORT", "stdio").lower() in ("http", "streamable-http")
 if REMOTE:
     from starlette.requests import Request
-    from starlette.responses import PlainTextResponse
+    from starlette.responses import PlainTextResponse, StreamingResponse
     import ava_auth
     _provider, _auth = ava_auth.from_env()
     mcp = FastMCP("furg-ava", auth_server_provider=_provider, auth=_auth, host="0.0.0.0",
@@ -51,6 +54,61 @@ if REMOTE:
     @mcp.custom_route("/health", methods=["GET"])
     async def _health(request: Request):
         return PlainTextResponse("ok")
+
+    @mcp.custom_route("/d/{token}", methods=["GET"])
+    async def _download_route(request: Request):
+        try:
+            d = _open_download(request.path_params["token"])
+        except RuntimeError as ex:
+            return PlainTextResponse(str(ex), status_code=403)
+        name = _safe(d.get("n") or "")
+        try:
+            full = _auth_url(d["u"]) + "&forcedownload=1"
+        except Exception as ex:
+            return PlainTextResponse(str(ex), status_code=400)
+        client = httpx.AsyncClient(timeout=120, follow_redirects=False)
+        try:
+            r = await client.send(client.build_request("GET", full), stream=True)
+        except Exception:
+            await client.aclose()
+            return PlainTextResponse("Erro ao falar com o AVA.", status_code=502)
+        if r.status_code != 200:
+            status = r.status_code
+            await r.aclose()
+            await client.aclose()
+            return PlainTextResponse(f"AVA respondeu HTTP {status}.", status_code=502)
+        size = int(r.headers.get("content-length", 0) or 0)
+        if size > MAX_BYTES:
+            await r.aclose()
+            await client.aclose()
+            return PlainTextResponse("Arquivo acima do limite de tamanho.", status_code=413)
+        ctype = r.headers.get("content-type") or "application/octet-stream"
+        if ctype.startswith("application/json") and size and size < 4096:
+            data = await r.aread()
+            await r.aclose()
+            await client.aclose()
+            return PlainTextResponse(f"AVA recusou o download: {data[:200].decode(errors='replace')}", status_code=502)
+        headers = {
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if size:
+            headers["Content-Length"] = str(size)
+
+        async def body():
+            sent = 0
+            try:
+                async for chunk in r.aiter_bytes(65536):
+                    sent += len(chunk)
+                    if sent > MAX_BYTES:
+                        return
+                    yield chunk
+            finally:
+                await r.aclose()
+                await client.aclose()
+
+        return StreamingResponse(body(), media_type=ctype, headers=headers)
 else:
     mcp = FastMCP("furg-ava")
 RO = ToolAnnotations(readOnlyHint=True)
@@ -361,6 +419,38 @@ def _download(url: str, dest: Path, filename: str | None = None) -> dict:
     return {"arquivo": str(target), "bytes": total}
 
 
+LINK_TTL = 3600
+_DL_KEY = hashlib.sha256((os.environ.get("AUTH_SECRET", "") + ".download").encode()).digest()
+
+
+def _sign_download(url: str, filename: str) -> tuple[str, int]:
+    exp = int(time.time()) + LINK_TTL
+    body = base64.urlsafe_b64encode(json.dumps({"u": url, "n": filename, "e": exp},
+                                               separators=(",", ":")).encode()).rstrip(b"=").decode()
+    sig = base64.urlsafe_b64encode(hmac.new(_DL_KEY, body.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+    return f"{body}.{sig}", exp
+
+
+def _open_download(token: str) -> dict:
+    try:
+        body, sig = token.split(".")
+        good = base64.urlsafe_b64encode(hmac.new(_DL_KEY, body.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+        if not hmac.compare_digest(sig, good):
+            raise ValueError
+        d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except Exception:
+        raise RuntimeError("Link inválido.")
+    if d.get("e", 0) < time.time():
+        raise RuntimeError("Link expirado. Gere outro.")
+    return d
+
+
+def _download_link(url: str, filename: str = "") -> dict:
+    name = _safe(filename or unquote(Path(urlparse(url).path).name) or "arquivo")
+    tok, exp = _sign_download(url, name)
+    return {"arquivo": name, "link": f"{os.environ['PUBLIC_URL'].rstrip('/')}/d/{tok}", "expira_em": _ts(exp)}
+
+
 def download_file(url: str, subdir: str = "", filename: str = "") -> str:
     """Baixa um arquivo do AVA (URL vinda de course_contents ou dos anexos de assignments) para a pasta de downloads
     (padrão ~/FURG). subdir é uma subpasta opcional; filename renomeia o arquivo."""
@@ -659,6 +749,34 @@ if not REMOTE:
     mcp.tool()(download_file)
     mcp.tool()(download_course_files)
     mcp.tool()(submit_assignment)
+else:
+    @mcp.tool(annotations=RO)
+    def download_file(url: str, filename: str = "") -> str:
+        """Gera um link temporário (1 hora) para baixar UM arquivo do AVA (URL vinda de course_contents,
+        read_topic, assignments ou forum_posts) no dispositivo do usuário. Sempre mostre o link na resposta
+        e avise que ele expira em 1 hora."""
+        return _j(_download_link(url, filename))
+
+    @mcp.tool(annotations=RO)
+    def download_course_files(course_id: int, only: str = "", limit: int = 30) -> str:
+        """Gera links temporários (1 hora) para baixar os arquivos (recursos e pastas) de uma disciplina.
+        'only' filtra por texto no nome do arquivo ou da seção; limit limita quantos links vêm (máx. 50).
+        Sempre mostre os links na resposta e avise que expiram em 1 hora."""
+        limit = min(max(limit, 1), 50)
+        out, total = [], 0
+        for s in call("core_course_get_contents", courseid=course_id):
+            for m in s.get("modules", []):
+                for f in m.get("contents") or []:
+                    if f.get("type") != "file" or not f.get("fileurl"):
+                        continue
+                    name = f["filename"]
+                    if only and only.lower() not in (name + " " + s["name"]).lower():
+                        continue
+                    total += 1
+                    if len(out) < limit:
+                        out.append({**_download_link(f["fileurl"], name), "secao": s["name"],
+                                    "tamanho": f.get("filesize")})
+        return _j({"arquivos": out, "total": total, "mostrados": len(out)})
 
 
 if __name__ == "__main__":

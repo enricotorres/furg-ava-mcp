@@ -97,6 +97,9 @@ download_file(url="<url de course_contents>", subdir="SO")  # um arquivo só
 - **Limite:** 300 MB por arquivo (`AVA_MAX_MB`).
 - **Só arquivos do AVA:** `download_file` recusa URLs de outros sites, e nenhum caminho consegue
   escapar da pasta de downloads (`../` é neutralizado).
+- **No modo remoto (claude.ai / Cloud Run):** em vez de gravar no servidor, `download_file` e
+  `download_course_files` devolvem **links temporários** (1 hora, assinados) para você baixar o
+  arquivo no seu dispositivo pelo navegador. Os links expiram e não dão acesso a outros arquivos.
 
 ## 🚀 Instalação
 

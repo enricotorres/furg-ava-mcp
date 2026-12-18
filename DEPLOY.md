@@ -4,8 +4,10 @@ Com `MCP_TRANSPORT=http` o servidor fala MCP por HTTP (streamable HTTP, sem esta
 e exige OAuth. O OAuth é de dono único (`ava_auth.py`): na hora de conectar, o Claude abre
 uma página deste servidor que pede a **senha de dono**; sem ela ninguém recebe token.
 Códigos e tokens são assinados com HMAC, então o contêiner pode dormir e reiniciar sem
-derrubar a conexão. Na nuvem os downloads ficam desligados (o disco é temporário);
-use `read_file` para ler o texto de PDFs, DOCX, PPTX etc.
+derrubar a conexão. Na nuvem o disco é temporário, então `download_file` e
+`download_course_files` não gravam arquivos: devolvem links temporários (1 hora, assinados
+com `AUTH_SECRET`) apontando para `/d/...`, que baixa o arquivo do AVA direto no navegador.
+Use `read_file` para ler o texto de PDFs, DOCX, PPTX etc.
 
 Segredos (nunca no repositório nem em chat):
 
