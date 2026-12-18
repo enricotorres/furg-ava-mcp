@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlparse, urlencode, urlsplit, urlunsplit, parse_qsl, unquote, quote
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
 BASE = os.environ.get("AVA_URL", "https://ava.furg.br").rstrip("/")
@@ -39,13 +39,19 @@ MAX_BYTES = int(os.environ.get("AVA_MAX_MB", "300")) * 1024 * 1024
 logging.getLogger("httpx").setLevel(logging.WARNING)
 TZ = ZoneInfo(os.environ.get("AVA_TZ", "America/Sao_Paulo"))
 REMOTE = os.environ.get("MCP_TRANSPORT", "stdio").lower() in ("http", "streamable-http")
+INSTRUCTIONS = (
+    "Para ler, resumir ou usar o conteúdo de documentos do AVA (PDF, DOCX, PPTX, ODT, HTML, TXT), "
+    "chame read_file(url) diretamente: ele baixa o arquivo no servidor e devolve o texto, sem precisar "
+    "salvar no computador. Para imagens (PNG/JPG/WebP/GIF) ou PDFs escaneados/sem texto, use "
+    "read_image(url, page). As ferramentas de download servem só para o usuário obter o arquivo em si."
+)
 if REMOTE:
     from starlette.requests import Request
     from starlette.responses import PlainTextResponse, StreamingResponse
     import ava_auth
     _provider, _auth = ava_auth.from_env()
-    mcp = FastMCP("furg-ava", auth_server_provider=_provider, auth=_auth, host="0.0.0.0",
-                  port=int(os.environ.get("PORT", "8080")), stateless_http=True, json_response=True)
+    mcp = FastMCP("furg-ava", instructions=INSTRUCTIONS, auth_server_provider=_provider, auth=_auth,
+                  host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), stateless_http=True, json_response=True)
 
     @mcp.custom_route("/login", methods=["GET", "POST"])
     async def _login(request: Request):
@@ -110,7 +116,7 @@ if REMOTE:
 
         return StreamingResponse(body(), media_type=ctype, headers=headers)
 else:
-    mcp = FastMCP("furg-ava")
+    mcp = FastMCP("furg-ava", instructions=INSTRUCTIONS)
 RO = ToolAnnotations(readOnlyHint=True)
 _state: dict = {}
 
@@ -488,13 +494,38 @@ def download_course_files(course_id: int, subdir: str = "", only: str = "", over
     return _j({"pasta": str(root), "baixados": done, "ja_existiam": len(skipped), "erros": errors})
 
 
-def _extract(name: str, ctype: str, data: bytes) -> str:
+def _decode(data: bytes, ctype: str) -> str:
+    m = re.search(r"charset=([\w.-]+)", ctype or "", re.I)
+    if m:
+        try:
+            return data.decode(m.group(1), errors="replace")
+        except LookupError:
+            pass
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def _extract(name: str, ctype: str, data: bytes, url: str = "") -> str:
     """Texto de PDF, DOCX/PPTX/ODT, HTML ou texto puro."""
     n = name.lower()
     if n.endswith(".pdf") or "pdf" in ctype:
         from pypdf import PdfReader
         pages = PdfReader(io.BytesIO(data)).pages
-        return "\n\n".join(f"[página {i + 1}]\n{(p.extract_text() or '').strip()}" for i, p in enumerate(pages))
+        texts = [(p.extract_text() or "").strip() for p in pages]
+        if not any(texts):
+            raise RuntimeError("PDF sem texto extraível (provavelmente escaneado). Use read_image(url, page=1) "
+                               "para ver as páginas como imagem.")
+        out = []
+        for i, t in enumerate(texts):
+            if t:
+                out.append(f"[página {i + 1}]\n{t}")
+            elif url:
+                out.append(f"[página {i + 1}: sem texto extraível; use read_image(url, page={i + 1})]")
+            else:
+                out.append(f"[página {i + 1}: sem texto extraível]")
+        return "\n\n".join(out)
     if n.endswith((".docx", ".pptx", ".odt", ".odp", ".ods")):
         z = zipfile.ZipFile(io.BytesIO(data))
         parts = sorted(f for f in z.namelist() if re.match(
@@ -506,39 +537,86 @@ def _extract(name: str, ctype: str, data: bytes) -> str:
             x = re.sub(r"</(w:p|a:p|text:p|text:h)>", "\n", x)
             out.append(htmllib.unescape(re.sub(r"<[^>]+>", "", x)).strip())
         return "\n\n".join(out)
-    text = data.decode("utf-8", errors="replace")
+    if b"\x00" in data[:2000]:
+        raise RuntimeError(f"{name}: formato binário que não sei ler como texto ({ctype or 'desconhecido'}). "
+                           "Se for imagem ou PDF escaneado, use read_image(url, page).")
+    text = _decode(data, ctype)
     if n.endswith((".html", ".htm")) or "html" in ctype:
         return _text(text)
-    if "\x00" in text[:2000]:
-        raise RuntimeError(f"{name}: formato binário que não sei ler como texto ({ctype or 'desconhecido'}).")
     return text
 
 
-@mcp.tool(annotations=RO)
-def read_file(url: str, offset: int = 0, max_chars: int = 20000) -> str:
-    """Lê o TEXTO de um arquivo do AVA (URL de course_contents, read_topic ou anexos de assignments):
-    PDF, DOCX, PPTX, ODT, HTML, TXT, código etc. Arquivos longos vêm em partes: use offset
-    com o valor 'proximo_offset' da resposta anterior."""
-    limit = min(MAX_BYTES, 50 * 1024 * 1024)
+def _get_file(url: str, limit: int, what: str) -> tuple[bytes, str]:
     data = bytearray()
     with httpx.stream("GET", _auth_url(url), timeout=120, follow_redirects=False) as r:
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
         ctype = r.headers.get("content-type", "")
         if int(r.headers.get("content-length", 0) or 0) > limit:
-            raise RuntimeError("Arquivo grande demais para ler como texto.")
+            raise RuntimeError(f"Arquivo grande demais para {what}.")
         for chunk in r.iter_bytes(65536):
             data += chunk
             if len(data) > limit:
-                raise RuntimeError("Arquivo grande demais para ler como texto.")
+                raise RuntimeError(f"Arquivo grande demais para {what}.")
     if ctype.startswith("application/json") and len(data) < 4096:
         raise RuntimeError(f"AVA recusou o arquivo: {data[:200].decode(errors='replace')}")
+    return bytes(data), ctype
+
+
+@mcp.tool(annotations=RO)
+def read_file(url: str, offset: int = 0, max_chars: int = 20000) -> str:
+    """Lê o TEXTO de um arquivo do AVA (URL de course_contents, read_topic ou anexos de assignments):
+    PDF, DOCX, PPTX, ODT, HTML, TXT, código etc. Use para ler, resumir ou responder sobre o documento
+    sem precisar baixá-lo. Arquivos longos vêm em partes: use offset com o valor 'proximo_offset' da
+    resposta anterior. Para imagens (PNG/JPG) ou PDF escaneado/sem texto, use read_image(url, page).
+    Funciona também no conector remoto (claude.ai / Claude Duet)."""
+    limit = min(MAX_BYTES, 50 * 1024 * 1024)
+    data, ctype = _get_file(url, limit, "ler como texto")
     name = unquote(Path(urlparse(url).path).name)
-    txt = _extract(name, ctype, bytes(data))
+    txt = _extract(name, ctype, data, url)
     part = txt[offset:offset + max_chars]
     nxt = offset + len(part)
     return _j({"arquivo": name, "total_caracteres": len(txt), "texto": part,
                "proximo_offset": nxt if nxt < len(txt) else None})
+
+
+IMAGE_FORMATS = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif"}
+
+
+@mcp.tool(annotations=RO)
+def read_image(url: str, page: int = 1):
+    """Lê como IMAGEM um arquivo de imagem do AVA (PNG, JPG, WebP, GIF) ou uma página de PDF (útil para
+    PDFs escaneados/sem texto e slides em imagem). page é o número da página (começa em 1) quando for PDF.
+    Para PDF/DOCX/PPTX com texto use read_file. Funciona também no conector remoto (claude.ai / Claude Duet)."""
+    limit = min(MAX_BYTES, 50 * 1024 * 1024)
+    data, ctype = _get_file(url, limit, "ler como imagem")
+    name = unquote(Path(urlparse(url).path).name)
+    low, mime = name.lower(), ctype.split(";")[0].strip().lower()
+    if low.endswith(".pdf") or "pdf" in mime:
+        import pypdfium2 as pdfium
+        from PIL import Image as PILImage
+        pdf = pdfium.PdfDocument(data)
+        try:
+            total = len(pdf)
+            if not 1 <= page <= total:
+                raise RuntimeError(f"Página {page} fora do intervalo (o PDF tem {total} páginas).")
+            img = pdf[page - 1].render(scale=1.5).to_pil()
+            if img.mode in ("RGBA", "LA"):
+                bg = PILImage.new("RGB", img.size, "white")
+                bg.paste(img, mask=img.getchannel("A"))
+                img = bg
+            else:
+                img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return [f"PDF {name}, página {page} de {total} (como imagem):",
+                    Image(data=buf.getvalue(), format="png")]
+        finally:
+            pdf.close()
+    fmt = next((v for k, v in IMAGE_FORMATS.items() if low.endswith(k)), None)
+    if not fmt:
+        raise RuntimeError(f"{name}: não é imagem nem PDF ({ctype or 'tipo desconhecido'}). Para texto use read_file.")
+    return [f"Imagem {name}:", Image(data=data, format=fmt)]
 
 
 @mcp.tool(annotations=RO)
@@ -752,16 +830,20 @@ if not REMOTE:
 else:
     @mcp.tool(annotations=RO)
     def download_file(url: str, filename: str = "") -> str:
-        """Gera um link temporário (1 hora) para baixar UM arquivo do AVA (URL vinda de course_contents,
-        read_topic, assignments ou forum_posts) no dispositivo do usuário. Sempre mostre o link na resposta
-        e avise que ele expira em 1 hora."""
-        return _j(_download_link(url, filename))
+        """Gera um link temporário (1 hora) para o USUÁRIO baixar UM arquivo do AVA (URL vinda de
+        course_contents, read_topic, assignments ou forum_posts) no dispositivo dele. Se o objetivo for
+        LER ou USAR o conteúdo do documento (resumir, extrair prazos, responder perguntas), use
+        read_file(url) — ou read_image(url, page) para imagens/PDF escaneado — em vez desta ferramenta.
+        Sempre mostre o link na resposta e avise que ele expira em 1 hora."""
+        return _j({**_download_link(url, filename),
+                   "para_ler": "Use read_file(url) para obter o texto do documento sem baixar."})
 
     @mcp.tool(annotations=RO)
     def download_course_files(course_id: int, only: str = "", limit: int = 30) -> str:
-        """Gera links temporários (1 hora) para baixar os arquivos (recursos e pastas) de uma disciplina.
-        'only' filtra por texto no nome do arquivo ou da seção; limit limita quantos links vêm (máx. 50).
-        Sempre mostre os links na resposta e avise que expiram em 1 hora."""
+        """Gera links temporários (1 hora) para o USUÁRIO baixar os arquivos (recursos e pastas) de uma
+        disciplina. Para ler ou usar o conteúdo de um documento, use read_file(url) (ou read_image para
+        imagens/PDF escaneado). 'only' filtra por texto no nome do arquivo ou da seção; limit limita
+        quantos links vêm (máx. 50). Sempre mostre os links na resposta e avise que expiram em 1 hora."""
         limit = min(max(limit, 1), 50)
         out, total = [], 0
         for s in call("core_course_get_contents", courseid=course_id):

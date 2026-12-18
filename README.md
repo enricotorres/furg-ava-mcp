@@ -50,7 +50,8 @@ e qualquer outro cliente que rode servidores MCP locais.
 | `notifications` | Notificações do AVA |
 | `messages` / `conversation` | Suas conversas de mensagens e o conteúdo de cada uma |
 | `send_message` | **Envia** uma mensagem em seu nome (o Claude deve pedir sua confirmação antes) |
-| `read_file` | Lê o texto de PDFs, DOCX, PPTX, ODT e HTML do AVA |
+| `read_file` | Lê o texto de PDFs, DOCX, PPTX, ODT e HTML do AVA (funciona também no conector remoto) |
+| `read_image` | Lê como imagem PNG/JPG/WebP/GIF ou uma página de PDF escaneado |
 | `submit_assignment` | **Entrega** arquivos do computador numa tarefa (só no modo local; não substitui entrega existente sem confirmação) |
 | `search_courses` | Busca disciplinas no catálogo |
 
@@ -76,8 +77,10 @@ O que é lido como texto:
 | Link (`url`) | O endereço externo (`link_externo`) |
 | Arquivos (`resource`, `folder`) | Nome, tamanho e URL (para baixar) |
 
-> ⚠️ **Limites:** imagens, vídeos, SCORM e o *conteúdo dos PDFs* não viram texto aqui. Para ler um PDF,
-> baixe com `download_file` / `download_course_files` e peça para a IA abrir o arquivo.
+> ⚠️ **Limites:** vídeos e SCORM não viram texto. PDFs com texto são lidos por `read_file`; PDFs
+> escaneados (sem texto extraível) e imagens use com `read_image(url, page=1)`. Para usar o conteúdo
+> de um documento numa conversa remota (claude.ai / Claude Duet), chame `read_file` diretamente: ele
+> baixa o arquivo no servidor e devolve o texto sem precisar salvar nada no computador.
 > Tarefas têm ferramenta própria (`assignments`) e fóruns também (`forum_discussions`).
 
 ### 📥 Baixar arquivos: `download_file` e `download_course_files`

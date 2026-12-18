@@ -7,7 +7,7 @@ Códigos e tokens são assinados com HMAC, então o contêiner pode dormir e rei
 derrubar a conexão. Na nuvem o disco é temporário, então `download_file` e
 `download_course_files` não gravam arquivos: devolvem links temporários (1 hora, assinados
 com `AUTH_SECRET`) apontando para `/d/...`, que baixa o arquivo do AVA direto no navegador.
-Use `read_file` para ler o texto de PDFs, DOCX, PPTX etc.
+Para o Claude/Duet usar o conteúdo dos documentos, use `read_file` (texto de PDFs, DOCX, PPTX etc.) ou `read_image` (imagens e páginas de PDF escaneado); o arquivo é baixado no servidor e o conteúdo volta no resultado da ferramenta.
 
 Segredos (nunca no repositório nem em chat):
 
